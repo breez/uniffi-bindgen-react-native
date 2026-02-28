@@ -44,6 +44,13 @@ pub(crate) struct IOsConfig {
 
     #[serde(default = "IOsConfig::default_codegen_output_dir")]
     pub(crate) codegen_output_dir: String,
+
+    /// Use a dynamic library (dylib) instead of a static library (staticlib).
+    ///
+    /// When true, the crate is compiled as a `cdylib` and packaged as a
+    /// `.framework` bundle inside the xcframework.
+    #[serde(default)]
+    pub(crate) use_dynamic_library: bool,
 }
 
 impl IOsConfig {
@@ -154,6 +161,7 @@ impl IOsArgs {
         let config = self.project_config()?;
         let crate_ = &config.crate_;
         let ios = &config.ios;
+        let use_dynamic = ios.use_dynamic_library;
         let target_list = &ios.targets;
 
         let targets = target_list
@@ -172,18 +180,19 @@ impl IOsArgs {
             .collect::<Vec<_>>();
 
         let target_files = if self.common_args.no_cargo {
-            let files = self.find_existing(&crate_.metadata()?, &targets);
+            let files = self.find_existing(&crate_.metadata()?, &targets, use_dynamic);
             if !files.is_empty() {
                 files
             } else {
-                self.cargo_build_all(crate_, &targets, &ios.cargo_extras)?
+                self.cargo_build_all(crate_, &targets, &ios.cargo_extras, use_dynamic)?
             }
         } else {
-            self.cargo_build_all(crate_, &targets, &ios.cargo_extras)?
+            self.cargo_build_all(crate_, &targets, &ios.cargo_extras, use_dynamic)?
         };
 
         Ok(if !self.no_xcodebuild {
-            let mut target_files = self.lipo_when_necessary(crate_, target_files)?;
+            let mut target_files =
+                self.lipo_when_necessary(crate_, target_files, use_dynamic)?;
             target_files.sort();
             if self.native_bindings {
                 self.generate_native_bindings(&config, &target_files)?;
@@ -200,6 +209,7 @@ impl IOsArgs {
         crate_: &CrateConfig,
         targets: &[Target],
         cargo_extras: &ExtraArgs,
+        use_dynamic: bool,
     ) -> Result<HashMap<Target, Utf8PathBuf>> {
         let mut target_files = HashMap::new();
         let metadata = crate_.metadata()?;
@@ -208,9 +218,12 @@ impl IOsArgs {
         for target in targets {
             self.cargo_build(&manifest_path, target, cargo_extras, &rust_dir)?;
 
-            // Now we need to get the path to the lib.a file, to feed to xcodebuild.
-            let library = metadata.library_path(Some(&target.triple), self.common_args.profile());
-            metadata.library_path_exists(&library)?;
+            let library = metadata.library_path_ext(
+                Some(&target.triple),
+                self.common_args.profile(),
+                use_dynamic,
+            );
+            metadata.library_path_exists_ext(&library, use_dynamic)?;
             target_files.insert(target.clone(), library);
         }
         Ok(target_files)
@@ -242,6 +255,7 @@ impl IOsArgs {
         &self,
         crate_: &CrateConfig,
         target_files: HashMap<Target, Utf8PathBuf>,
+        use_dynamic: bool,
     ) -> Result<Vec<Utf8PathBuf>> {
         let mut by_platform = HashMap::new();
         for (target, file) in target_files {
@@ -257,7 +271,7 @@ impl IOsArgs {
             } else {
                 let dir = metadata.target_dir().join("lipo").join(p.lib_folder_name());
                 mk_dir(&dir)?;
-                let output = dir.join(metadata.library_file(Some("ios")));
+                let output = dir.join(metadata.library_file_ext(Some("ios"), use_dynamic));
                 let mut cmd = Command::new("lipo");
                 cmd.arg("-create");
                 for f in files {
@@ -316,16 +330,13 @@ impl IOsArgs {
             mv_files("h", &native_bindings_dir, &header_dir)?;
             self.merge_modulemaps(&native_bindings_dir, &header_dir.join("module.modulemap"))?;
         }
-        let mut library_args = Vec::new();
-        for library in target_files {
-            // :eyes: single dash arg.
-            library_args.push("-library".to_string());
-            library_args.push(library.to_string());
-            if self.native_bindings {
-                library_args.push("-headers".to_string());
-                library_args.push(header_dir.to_string());
-            }
-        }
+
+        let library_args = if ios.use_dynamic_library {
+            self.framework_bundle_args(config, target_files)?
+        } else {
+            self.static_library_args(target_files, &header_dir)
+        };
+
         let framework_path = ios.framework_path(project_root);
         if framework_path.exists() {
             rm_dir(&framework_path)?;
@@ -341,6 +352,92 @@ impl IOsArgs {
             rm_dir(&header_dir)?;
         }
         Ok(())
+    }
+
+    fn static_library_args(
+        &self,
+        target_files: &[Utf8PathBuf],
+        header_dir: &Utf8Path,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        for library in target_files {
+            // :eyes: single dash arg.
+            args.push("-library".to_string());
+            args.push(library.to_string());
+            if self.native_bindings {
+                args.push("-headers".to_string());
+                args.push(header_dir.to_string());
+            }
+        }
+        args
+    }
+
+    /// Wraps each dylib in a `.framework` bundle suitable for
+    /// `xcodebuild -create-xcframework -framework`.
+    fn framework_bundle_args(
+        &self,
+        config: &ProjectConfig,
+        target_files: &[Utf8PathBuf],
+    ) -> Result<Vec<String>> {
+        let ios = &config.ios;
+        let metadata = config.crate_.metadata()?;
+        let framework_name = &ios.framework_name;
+        let staging_dir = metadata.target_dir().join("framework-staging");
+
+        let mut args = Vec::new();
+        for (i, dylib_path) in target_files.iter().enumerate() {
+            let bundle_dir = staging_dir.join(format!("{i}"));
+            let dot_framework = bundle_dir.join(format!("{framework_name}.framework"));
+            if dot_framework.exists() {
+                rm_dir(&dot_framework)?;
+            }
+            mk_dir(&dot_framework)?;
+
+            // Copy the dylib as the framework binary (no extension).
+            let framework_binary = dot_framework.join(framework_name);
+            std::fs::copy(dylib_path.as_std_path(), framework_binary.as_std_path())?;
+
+            // Create a minimal Info.plist.
+            let info_plist = dot_framework.join("Info.plist");
+            let plist_contents = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>{framework_name}</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.rust.{framework_name}</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundlePackageType</key>
+    <string>FMWK</string>
+    <key>CFBundleExecutable</key>
+    <string>{framework_name}</string>
+</dict>
+</plist>"#
+            );
+            std::fs::write(info_plist.as_std_path(), plist_contents)?;
+
+            if self.native_bindings {
+                let native_bindings_dir =
+                    ios.native_bindings_dir(config.project_root());
+                let header_dest = dot_framework.join("Headers");
+                mk_dir(&header_dest)?;
+                // Copy headers into the framework bundle.
+                for entry in native_bindings_dir.join("headers").read_dir_utf8()? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        let dest = header_dest.join(entry.file_name());
+                        std::fs::copy(entry.path(), dest.as_std_path())?;
+                    }
+                }
+            }
+
+            args.push("-framework".to_string());
+            args.push(dot_framework.to_string());
+        }
+        Ok(args)
     }
 
     fn merge_modulemaps(&self, dir: &Utf8Path, out_file: &Utf8Path) -> Result<()> {
@@ -364,12 +461,14 @@ impl IOsArgs {
         &self,
         metadata: &CrateMetadata,
         targets: &[Target],
+        use_dynamic: bool,
     ) -> HashMap<Target, Utf8PathBuf> {
         let profile = self.common_args.profile();
         targets
             .iter()
             .filter_map(|target| {
-                let library = metadata.library_path(Some(&target.triple), profile);
+                let library =
+                    metadata.library_path_ext(Some(&target.triple), profile, use_dynamic);
                 if library.exists() {
                     Some((target.clone(), library))
                 } else {

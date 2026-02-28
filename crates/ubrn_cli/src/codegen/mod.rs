@@ -479,6 +479,7 @@ mod tests {
                 targets: Default::default(),
                 cargo_extras: ExtraArgs::default(),
                 codegen_output_dir: "ios/generated".to_string(),
+                use_dynamic_library: false,
             };
             let bindings = BindingsConfig {
                 cpp: "cpp/bindings".to_string(),
