@@ -10,8 +10,12 @@
 #include "UniffiCallInvoker.h"
 #include <jsi/jsi.h>
 
+// capacity and len are u64 in uniffi-core's #[repr(C)] RustBuffer regardless of
+// pointer width, so they cannot be size_t: on 32-bit ABIs that shrinks the
+// struct to 12 bytes against Rust's 20 and every buffer crossing the FFI is
+// misread.
 struct RustBuffer {
-  size_t capacity;
-  size_t len;
+  uint64_t capacity;
+  uint64_t len;
   uint8_t *data;
 };
